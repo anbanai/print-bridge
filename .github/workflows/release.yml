@@ -77,35 +77,19 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         include:
-          # Build Windows installers first so a delayed ARM runner cannot block the
-          # client assets users need to download from the release.
+          # This release is a Windows download-only release. Do not create signed
+          # Tauri updater artifacts or publish an updater manifest.
           - platform: windows-latest
-            args: --target x86_64-pc-windows-msvc --bundles nsis
+            args: --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
             msi_version: false
-            upload_updater_json: true
+            upload_updater_json: false
           - platform: windows-latest
-            args: --target x86_64-pc-windows-msvc --bundles msi
+            args: --target x86_64-pc-windows-msvc --bundles msi --config '{"bundle":{"createUpdaterArtifacts":false}}'
             msi_version: true
             upload_updater_json: false
-          - platform: macos-latest
-            args: --target aarch64-apple-darwin
-            msi_version: false
-            upload_updater_json: true
-          - platform: macos-15-intel
-            args: --target x86_64-apple-darwin
-            msi_version: false
-            upload_updater_json: true
-          - platform: ubuntu-22.04
-            args: --target x86_64-unknown-linux-gnu --bundles deb,rpm,appimage
-            msi_version: false
-            upload_updater_json: true
-          - platform: ubuntu-22.04-arm
-            args: --target aarch64-unknown-linux-gnu --bundles deb,rpm,appimage
-            msi_version: false
-            upload_updater_json: true
 
     runs-on: ${{ matrix.platform }}
 
@@ -232,40 +216,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/patch-updater-json.mjs
 
-  publish-headless:
-    needs: prepare-release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: ubuntu-22.04
-            rust_target: x86_64-unknown-linux-gnu
-            deb_arch: amd64
-          - platform: ubuntu-22.04-arm
-            rust_target: aarch64-unknown-linux-gnu
-            deb_arch: arm64
-    runs-on: ${{ matrix.platform }}
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install package tools
-        run: sudo apt-get update && sudo apt-get install -y rpm
-      - name: Build headless packages
-        env:
-          CARGO_BUILD_TARGET: ${{ matrix.rust_target }}
-          PACKAGE_ARCH: ${{ matrix.deb_arch }}
-        run: scripts/build-server-packages.sh
-      - name: Upload packages to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          gh release upload "${{ needs.prepare-release.outputs.tag }}" target/packages/* --clobber
-
   cleanup-release-signatures:
-    needs: [prepare-release, publish-tauri, publish-headless]
+    needs: [prepare-release, publish-tauri]
     if: always()
     runs-on: ubuntu-latest
     permissions:
