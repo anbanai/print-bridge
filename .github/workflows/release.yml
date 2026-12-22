@@ -80,6 +80,16 @@ jobs:
       max-parallel: 1
       matrix:
         include:
+          # Build Windows installers first so a delayed ARM runner cannot block the
+          # client assets users need to download from the release.
+          - platform: windows-latest
+            args: --target x86_64-pc-windows-msvc --bundles nsis
+            msi_version: false
+            upload_updater_json: true
+          - platform: windows-latest
+            args: --target x86_64-pc-windows-msvc --bundles msi
+            msi_version: true
+            upload_updater_json: false
           - platform: macos-latest
             args: --target aarch64-apple-darwin
             msi_version: false
@@ -96,14 +106,6 @@ jobs:
             args: --target aarch64-unknown-linux-gnu --bundles deb,rpm,appimage
             msi_version: false
             upload_updater_json: true
-          - platform: windows-latest
-            args: --target x86_64-pc-windows-msvc --bundles nsis
-            msi_version: false
-            upload_updater_json: true
-          - platform: windows-latest
-            args: --target x86_64-pc-windows-msvc --bundles msi
-            msi_version: true
-            upload_updater_json: false
 
     runs-on: ${{ matrix.platform }}
 
