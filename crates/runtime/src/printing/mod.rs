@@ -34,6 +34,46 @@ pub(crate) fn windows_physical_paper_dimensions(
     }
 }
 
+/// 判断枚举结果缓存是否仍对应当前驱动默认配置且未过期。
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_paper_cache_is_fresh(
+    same_devmode: bool,
+    age_seconds: u64,
+    ttl_seconds: u64,
+) -> bool {
+    same_devmode && age_seconds < ttl_seconds
+}
+
+/// 只将默认 DEVMODE 中的驱动私有纸型绑定到它自己的同名 Windows 表单。
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_is_default_private_form(
+    form_name: &str,
+    default_form_name: Option<&str>,
+    default_paper_kind: i16,
+    default_has_paper_kind: bool,
+) -> bool {
+    default_paper_kind > 0
+        && default_has_paper_kind
+        && default_form_name.is_some_and(|name| name.eq_ignore_ascii_case(form_name))
+}
+
+/// 默认 DEVMODE 对应的已命名 Windows 表单可容忍少量驱动测量偏差。
+///
+/// 只对默认 DEVMODE 的私有纸型快速路径使用：沿走纸方向严格要求 1 mm，
+/// 横向最多 3 mm（例如标签机常见的 76 mm 表单与约 78.5 mm device caps）。
+/// 不允许把横纵尺寸互换，避免用错误方向的纸型打印。
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_default_form_dimensions(
+    form_width: f64,
+    form_height: f64,
+    physical_width: f64,
+    physical_height: f64,
+) -> Option<(f64, f64)> {
+    let width_error = (form_width - physical_width).abs();
+    let height_error = (form_height - physical_height).abs();
+    (width_error <= 3.0 && height_error <= 1.0).then_some((form_width, form_height))
+}
+
 /// 返回当前目标平台的打印后端。
 pub fn default_backend() -> Box<dyn PrintBackend + Send + Sync> {
     #[cfg(target_os = "macos")]
@@ -244,6 +284,41 @@ mod tests {
     use super::{cups_media_option, resolve_paper_for_print, sumatra_print_settings, PaperInfo};
 
     #[test]
+    fn windows_default_private_form_requires_matching_name_and_valid_kind() {
+        assert!(super::windows_is_default_private_form(
+            "sf_76x130",
+            Some("SF_76X130"),
+            259,
+            true
+        ));
+        assert!(!super::windows_is_default_private_form(
+            "sf_76x130",
+            Some("another-form"),
+            259,
+            true
+        ));
+        assert!(!super::windows_is_default_private_form(
+            "sf_76x130",
+            Some("sf_76x130"),
+            0,
+            true
+        ));
+        assert!(!super::windows_is_default_private_form(
+            "sf_76x130",
+            Some("sf_76x130"),
+            259,
+            false
+        ));
+    }
+
+    #[test]
+    fn windows_paper_cache_refreshes_on_devmode_change_or_expiry() {
+        assert!(super::windows_paper_cache_is_fresh(true, 59, 60));
+        assert!(!super::windows_paper_cache_is_fresh(true, 60, 60));
+        assert!(!super::windows_paper_cache_is_fresh(false, 1, 60));
+    }
+
+    #[test]
     fn windows_paper_uses_measured_orientation_and_nominal_dimensions() {
         assert_eq!(
             super::windows_physical_paper_dimensions(210.0, 297.0, 296.9, 209.9),
@@ -260,6 +335,30 @@ mod tests {
         assert_eq!(
             super::windows_physical_paper_dimensions(230.0, 230.5, 230.5, 230.0),
             Some((230.5, 230.0))
+        );
+    }
+
+    #[test]
+    fn default_private_form_accepts_only_bounded_same_orientation_driver_mismatch() {
+        assert_eq!(
+            super::windows_default_form_dimensions(76.0, 130.0, 78.577, 130.003),
+            Some((76.0, 130.0))
+        );
+        assert_eq!(
+            super::windows_default_form_dimensions(76.0, 130.0, 76.0, 130.0),
+            Some((76.0, 130.0))
+        );
+        assert_eq!(
+            super::windows_default_form_dimensions(76.0, 130.0, 130.0, 76.0),
+            None
+        );
+        assert_eq!(
+            super::windows_default_form_dimensions(76.0, 130.0, 79.01, 130.0),
+            None
+        );
+        assert_eq!(
+            super::windows_default_form_dimensions(76.0, 130.0, 78.0, 131.01),
+            None
         );
     }
 

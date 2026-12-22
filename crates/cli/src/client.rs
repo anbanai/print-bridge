@@ -12,6 +12,8 @@ use async_trait::async_trait;
 
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
 pub const MAX_IPC_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum time the CLI waits for an Agent IPC response (paper enumeration can be slow).
+pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 本地 IPC 命令请求。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +104,17 @@ async fn exchange<S>(stream: &mut S, command: Command) -> Result<CommandResult, 
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    exchange_with_timeout(stream, command, IPC_RESPONSE_TIMEOUT).await
+}
+
+async fn exchange_with_timeout<S>(
+    stream: &mut S,
+    command: Command,
+    response_timeout: Duration,
+) -> Result<CommandResult, CommandError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let request = CommandRequest {
         protocol_version: IPC_PROTOCOL_VERSION,
         request_id: Uuid::new_v4(),
@@ -110,7 +123,7 @@ where
     let payload = serde_json::to_vec(&request)
         .map_err(|error| CommandError::new(CommandErrorKind::Runtime, error.to_string()))?;
     write_frame(stream, &payload).await?;
-    let response_payload = tokio::time::timeout(Duration::from_secs(10), read_frame(stream))
+    let response_payload = tokio::time::timeout(response_timeout, read_frame(stream))
         .await
         .map_err(|_| CommandError::new(CommandErrorKind::Runtime, "IPC request timed out"))??;
     let response: CommandResponse = serde_json::from_slice(&response_payload)
@@ -166,4 +179,26 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u
         .await
         .map_err(|error| CommandError::new(CommandErrorKind::Runtime, error.to_string()))?;
     Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exchange_with_timeout, IPC_RESPONSE_TIMEOUT};
+    use crate::{Command, CommandErrorKind};
+    use std::time::Duration;
+
+    #[test]
+    fn ipc_response_timeout_is_twenty_seconds() {
+        assert_eq!(IPC_RESPONSE_TIMEOUT, Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn ipc_exchange_reports_response_timeout() {
+        let (mut client, _server) = tokio::io::duplex(4096);
+        let error = exchange_with_timeout(&mut client, Command::Status, Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, CommandErrorKind::Runtime);
+        assert_eq!(error.message, "IPC request timed out");
+    }
 }

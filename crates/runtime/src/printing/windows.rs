@@ -1,16 +1,21 @@
 use super::{
     submitted_at_rfc3339, sumatra_print_settings,
     windows_buffer::{read_buffer, BufferRead},
+    windows_default_form_dimensions, windows_is_default_private_form, windows_paper_cache_is_fresh,
     windows_physical_paper_dimensions, PaperInfo, PrintBackend, PrintError, PrintOptions,
     PrintResult, PrintSubmission, PrintTrackingOutcome, PrinterInfo, RawPrintOptions,
 };
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     ffi::OsStr,
+    hash::{Hash, Hasher},
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     ptr,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, DocumentPropertiesW, EndDocPrinter, EndPagePrinter, EnumFormsW, GetPrinterW,
@@ -27,6 +32,15 @@ use windows_sys::Win32::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const PAPER_CACHE_TTL: Duration = Duration::from_secs(60);
+static PAPER_CACHE: OnceLock<Mutex<HashMap<String, CachedPapers>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct CachedPapers {
+    devmode_signature: u64,
+    loaded_at: Instant,
+    papers: Vec<PaperInfo>,
+}
 
 /// Windows 打印后端：用 PowerShell 发现打印机，用 SumatraPDF 执行打印。
 #[derive(Debug, Clone)]
@@ -143,14 +157,66 @@ fn read_driver_papers(printer_name: &str) -> PrintResult<Vec<PaperInfo>> {
     if unsafe { OpenPrinterW(name.as_ptr(), &mut printer, ptr::null()) } == 0 {
         return Err(command_error("OpenPrinterW", last_os_error()));
     }
-    let result = read_validated_papers(printer, &name);
+    let result = (|| {
+        let default_mode = read_default_devmode(printer, &name)?;
+        let signature = devmode_signature(&default_mode)?;
+        let cache = PAPER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(printer_name).cloned())
+            .filter(|cached| {
+                windows_paper_cache_is_fresh(
+                    cached.devmode_signature == signature,
+                    cached.loaded_at.elapsed().as_secs(),
+                    PAPER_CACHE_TTL.as_secs(),
+                )
+            })
+        {
+            return Ok(cached.papers);
+        }
+
+        let papers = read_validated_papers(printer, &name, &default_mode)?;
+        if let Ok(mut cache) = cache.lock() {
+            if cache.len() >= 64 {
+                cache.retain(|_, value| value.loaded_at.elapsed() < PAPER_CACHE_TTL);
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                printer_name.to_string(),
+                CachedPapers {
+                    devmode_signature: signature,
+                    loaded_at: Instant::now(),
+                    papers: papers.clone(),
+                },
+            );
+        }
+        Ok(papers)
+    })();
     unsafe { ClosePrinter(printer) };
     result
 }
 
-/// 对已打开的打印机读取表单，保留用户默认设置用于纸型编号的等效验证。
-fn read_validated_papers(printer: PRINTER_HANDLE, name: &[u16]) -> PrintResult<Vec<PaperInfo>> {
-    let default_mode = read_default_devmode(printer, name)?;
+fn devmode_signature(mode: &[u64]) -> PrintResult<u64> {
+    let devmode = unsafe { &*mode.as_ptr().cast::<DEVMODEW>() };
+    let length = usize::from(devmode.dmSize) + usize::from(devmode.dmDriverExtra);
+    if length < std::mem::size_of::<DEVMODEW>() || length > mode.len() * 8 {
+        return Err(command_error("GetPrinterW", "invalid DEVMODE size".into()));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(mode.as_ptr().cast::<u8>(), length) };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Ok(hasher.finish())
+}
+
+/// 对已打开的打印机读取表单，优先保留默认 DEVMODE 的驱动私有纸型。
+fn read_validated_papers(
+    printer: PRINTER_HANDLE,
+    name: &[u16],
+    default_mode: &[u64],
+) -> PrintResult<Vec<PaperInfo>> {
     let (forms, count) = read_buffer("EnumFormsW", |buffer| {
         let mut needed = 0;
         let mut count = 0;
@@ -174,6 +240,17 @@ fn read_validated_papers(printer: PRINTER_HANDLE, name: &[u16]) -> PrintResult<V
     if count > forms.len() * 8 / std::mem::size_of::<FORM_INFO_1W>() {
         return Err(command_error("EnumFormsW", "invalid form count".into()));
     }
+
+    let default = unsafe { &*default_mode.as_ptr().cast::<DEVMODEW>() };
+    let default_kind = default.Anonymous1.Anonymous1.dmPaperSize;
+    let default_form_name = default
+        .dmFormName
+        .iter()
+        .position(|value| *value == 0)
+        .map(|length| String::from_utf16_lossy(&default.dmFormName[..length]));
+    let default_physical = (default_kind > 0 && default.dmFields & DM_PAPERSIZE != 0)
+        .then(|| physical_paper_size(name, default_mode))
+        .flatten();
     let mut papers = Vec::new();
     for index in 0..count {
         let form = unsafe { &*forms.as_ptr().cast::<FORM_INFO_1W>().add(index) };
@@ -191,51 +268,82 @@ fn read_validated_papers(printer: PRINTER_HANDLE, name: &[u16]) -> PrintResult<V
         let Some(length) = raw_name.iter().position(|value| *value == 0) else {
             continue;
         };
-        let mut candidate = default_mode.clone();
-        let mode = unsafe { &mut *candidate.as_mut_ptr().cast::<DEVMODEW>() };
-        mode.dmFormName.fill(0);
-        mode.dmFormName[..length].copy_from_slice(&raw_name[..length]);
-        mode.dmFields &= !(DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH);
-        mode.dmFields |= DM_FORMNAME;
-        if !validate_devmode(printer, name, &mut candidate) {
-            continue;
-        }
-        let kind = unsafe {
-            (*candidate.as_ptr().cast::<DEVMODEW>())
-                .Anonymous1
-                .Anonymous1
-                .dmPaperSize
+        let form_name = String::from_utf16_lossy(&raw_name[..length]);
+        let is_default_private_form = windows_is_default_private_form(
+            &form_name,
+            default_form_name.as_deref(),
+            default_kind,
+            default.dmFields & DM_PAPERSIZE != 0,
+        );
+        let (kind, dimensions) = if is_default_private_form {
+            // Drivers such as Seagull map a private default form to USER/256 when only
+            // dmFormName is submitted. Keep the original default DEVMODE and its private ID.
+            let mut effective = default_mode.to_vec();
+            if !validate_devmode(printer, name, &mut effective) {
+                continue;
+            }
+            let physical = physical_paper_size(name, &effective).or(default_physical);
+            let Some((width, height)) = physical else {
+                continue;
+            };
+            let form_width = f64::from(form.Size.cx) / 1000.0;
+            let form_height = f64::from(form.Size.cy) / 1000.0;
+            let Some(dimensions) =
+                windows_default_form_dimensions(form_width, form_height, width, height)
+            else {
+                continue;
+            };
+            (default_kind, dimensions)
+        } else {
+            let mut candidate = default_mode.to_vec();
+            let mode = unsafe { &mut *candidate.as_mut_ptr().cast::<DEVMODEW>() };
+            mode.dmFormName.fill(0);
+            mode.dmFormName[..length].copy_from_slice(&raw_name[..length]);
+            mode.dmFields &= !(DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH);
+            mode.dmFields |= DM_FORMNAME;
+            if !validate_devmode(printer, name, &mut candidate) {
+                continue;
+            }
+            let kind = unsafe {
+                (*candidate.as_ptr().cast::<DEVMODEW>())
+                    .Anonymous1
+                    .Anonymous1
+                    .dmPaperSize
+            };
+            if kind <= 0 {
+                continue;
+            }
+            // SumatraPDF 3.6.1 only overrides the paper kind; validate that equivalent mode.
+            let mut effective = default_mode.to_vec();
+            let mode = unsafe { &mut *effective.as_mut_ptr().cast::<DEVMODEW>() };
+            mode.Anonymous1.Anonymous1.dmPaperSize = kind;
+            mode.dmFields |= DM_PAPERSIZE;
+            if !validate_devmode(printer, name, &mut effective) {
+                continue;
+            }
+            let Some((width, height)) = physical_paper_size(name, &effective) else {
+                continue;
+            };
+            let form_width = f64::from(form.Size.cx) / 1000.0;
+            let form_height = f64::from(form.Size.cy) / 1000.0;
+            let Some(dimensions) =
+                windows_physical_paper_dimensions(form_width, form_height, width, height)
+            else {
+                continue;
+            };
+            (kind, dimensions)
         };
-        if kind <= 0
-            || papers
-                .iter()
-                .any(|paper: &PaperInfo| paper.id == kind.to_string())
+        if papers
+            .iter()
+            .any(|paper: &PaperInfo| paper.id == kind.to_string())
         {
             continue;
         }
-        // SumatraPDF 3.6.1 只覆盖默认 DEVMODE 的纸型编号，再交给驱动验证。
-        let mut effective = default_mode.clone();
-        let mode = unsafe { &mut *effective.as_mut_ptr().cast::<DEVMODEW>() };
-        mode.Anonymous1.Anonymous1.dmPaperSize = kind;
-        mode.dmFields |= DM_PAPERSIZE;
-        if !validate_devmode(printer, name, &mut effective) {
-            continue;
-        }
-        let Some((width_mm, height_mm)) = physical_paper_size(name, &effective) else {
-            continue;
-        };
-        let form_width = f64::from(form.Size.cx) / 1000.0;
-        let form_height = f64::from(form.Size.cy) / 1000.0;
-        let Some((width_mm, height_mm)) =
-            windows_physical_paper_dimensions(form_width, form_height, width_mm, height_mm)
-        else {
-            continue;
-        };
         papers.push(PaperInfo {
             id: kind.to_string(),
-            name: String::from_utf16_lossy(&raw_name[..length]),
-            width_mm,
-            height_mm,
+            name: form_name,
+            width_mm: dimensions.0,
+            height_mm: dimensions.1,
         });
     }
     Ok(papers)

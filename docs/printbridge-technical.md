@@ -93,7 +93,7 @@ flowchart LR
 
 ### 本地 IPC
 
-外部 CLI 管理运行中 Agent 时不经过 HTTP。Unix 使用 runtime 目录下的 `agent.sock`，权限固定为 `0660`；Windows 使用稳定命名管道。请求和响应使用带 `protocol_version`、`request_id` 的 JSON envelope，外层帧为 4-byte big-endian 长度，单帧最大 8 MiB。GUI 的 Tauri adapter 与 Agent 位于同一进程，直接调用同一个 `CommandService`，不启动子进程，也不解析 CLI stdout。
+外部 CLI 管理运行中 Agent 时不经过 HTTP。Unix 使用 runtime 目录下的 `agent.sock`，权限固定为 `0660`；Windows 使用稳定命名管道。请求和响应使用带 `protocol_version`、`request_id` 的 JSON envelope，外层帧为 4-byte big-endian 长度，单帧最大 8 MiB。CLI 等待 Agent 响应的默认超时为 20 秒；这只给慢速驱动枚举更多响应时间，不替代打印纸型发现与缓存优化。GUI 的 Tauri adapter 与 Agent 位于同一进程，直接调用同一个 `CommandService`，不启动子进程，也不解析 CLI stdout。
 
 桌面默认 runtime 目录位于应用配置目录的 `run/`；Linux headless 使用 `/run/print-bridge/agent.sock`。IPC server 和 WebSocket、队列 worker、远程 worker 共用同一个取消信号，并由 `AgentHandle` 统一等待关闭和清理。
 
@@ -725,6 +725,8 @@ Windows 打印依赖随包资源中的 SumatraPDF：
 ```text
 apps/desktop/src-tauri/resources/windows/SumatraPDF.exe
 ```
+
+Windows 纸型发现优先保留打印机默认 DEVMODE 中的纸型编号，并仅将其关联到同名 Windows 表单；这样可兼容 Seagull 等驱动把私有纸型编号保存在默认 DEVMODE、却在单独设置 `dmFormName` 时回退到 `USER` 的行为。该默认纸型路径依据枚举表单尺寸，允许横向驱动测量最多 3 mm 的偏差、走纸方向最多 1 mm，且不接受旋转方向不符；其他表单继续执行更严格的物理尺寸校验。纸型列表按打印机和完整默认 DEVMODE 缓存 60 秒，DEVMODE 变化立即重探测，过期后也会重探测，以覆盖未反映到 DEVMODE 的驱动更新。
 
 当前资源来自 SumatraPDF 3.6.1 64-bit portable：
 
