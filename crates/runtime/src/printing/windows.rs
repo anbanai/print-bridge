@@ -242,7 +242,7 @@ fn read_validated_papers(
     }
 
     let default = unsafe { &*default_mode.as_ptr().cast::<DEVMODEW>() };
-    let default_kind = default.Anonymous1.Anonymous1.dmPaperSize;
+    let default_kind = unsafe { default.Anonymous1.Anonymous1.dmPaperSize };
     let default_form_name = default
         .dmFormName
         .iter()
